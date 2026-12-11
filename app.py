@@ -3,6 +3,12 @@ from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.utils import secure_filename
 from flask_sqlalchemy import SQLAlchemy
 import os
+import json
+import time
+from html.parser import HTMLParser
+from html import unescape
+from urllib.request import Request, urlopen
+from urllib.parse import urlparse
 import docx2txt
 import PyPDF2
 from pdfminer.high_level import extract_text
@@ -335,9 +341,243 @@ def login():
 
     return render_template('login.html')
 
+# Remotive's public API asks consumers to refresh no more than four times a day.
+# A six-hour disk cache keeps searches local and avoids fetching once per user query.
+REMOTIVE_API_URL = "https://remotive.com/api/remote-jobs"
+REMOTIVE_CACHE_PATH = os.path.join(app.instance_path, "remotive_jobs_cache.json")
+REMOTIVE_CACHE_TTL = 6 * 60 * 60
+
+
+class _VisibleTextParser(HTMLParser):
+    """Extract readable text from the HTML descriptions returned by Remotive."""
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts = []
+        self.skip_depth = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("script", "style"):
+            self.skip_depth += 1
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style") and self.skip_depth:
+            self.skip_depth -= 1
+
+    def handle_data(self, data):
+        if not self.skip_depth:
+            self.parts.append(data)
+
+
+def _clean_job_description(value):
+    parser = _VisibleTextParser()
+    parser.feed(unescape(value or ""))
+    return " ".join(" ".join(parser.parts).split())
+
+
+def _get_remotive_jobs():
+    """Return cached remote jobs, refreshing the public API at most every six hours."""
+    cached_jobs = []
+    cached_at = 0
+    try:
+        with open(REMOTIVE_CACHE_PATH, "r", encoding="utf-8") as cache_file:
+            cache = json.load(cache_file)
+        cached_jobs = cache.get("jobs", [])
+        cached_at = float(cache.get("fetched_at", 0))
+        if cached_jobs and time.time() - cached_at < REMOTIVE_CACHE_TTL:
+            return cached_jobs, None
+    except (OSError, ValueError, TypeError):
+        pass
+
+    try:
+        request = Request(
+            REMOTIVE_API_URL,
+            headers={"User-Agent": "ResumeAnalyzerJobSearch/1.0"}
+        )
+        with urlopen(request, timeout=15) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        raw_jobs = payload.get("jobs", [])
+        if not isinstance(raw_jobs, list):
+            raise ValueError("Unexpected response from job source")
+
+        jobs = []
+        for item in raw_jobs:
+            if not isinstance(item, dict):
+                continue
+            listing_url = item.get("url", "")
+            parsed_url = urlparse(listing_url)
+            if parsed_url.scheme != "https" or parsed_url.hostname not in ("remotive.com", "www.remotive.com"):
+                continue
+            description = _clean_job_description(item.get("description", ""))
+            jobs.append({
+                "title": item.get("title") or "Untitled role",
+                "company": item.get("company_name") or "Company not listed",
+                "location": item.get("candidate_required_location") or "Remote",
+                "job_type": (item.get("job_type") or "Not specified").replace("_", " ").title(),
+                "salary": item.get("salary") or "Not listed",
+                "category": item.get("category") or "",
+                "description": description[:520] + ("…" if len(description) > 520 else ""),
+                "search_text": " ".join((
+                    str(item.get("title") or ""), str(item.get("company_name") or ""),
+                    str(item.get("category") or ""), str(item.get("job_type") or ""),
+                    str(item.get("candidate_required_location") or ""), description
+                )),
+                "publication_date": item.get("publication_date") or "",
+                "url": listing_url,
+                "source": "Remotive",
+                "is_remote": True,
+            })
+
+        os.makedirs(app.instance_path, exist_ok=True)
+        with open(REMOTIVE_CACHE_PATH, "w", encoding="utf-8") as cache_file:
+            json.dump({"fetched_at": time.time(), "jobs": jobs}, cache_file)
+        return jobs, None
+    except Exception:
+        if cached_jobs:
+            return cached_jobs, "Could not refresh live listings; showing the last cached results."
+        return [], "Job listings are temporarily unavailable. Please try again shortly."
+
+
+def _get_arbeitnow_jobs():
+    """Fetch and cache several pages of non-remote and remote Arbeitnow jobs."""
+    cache_path = os.path.join(app.instance_path, "arbeitnow_jobs_cache.json")
+    cached_jobs = []
+    try:
+        with open(cache_path, "r", encoding="utf-8") as cache_file:
+            cache = json.load(cache_file)
+        cached_jobs = cache.get("jobs", [])
+        if cached_jobs and time.time() - float(cache.get("fetched_at", 0)) < REMOTIVE_CACHE_TTL:
+            return cached_jobs, None
+    except (OSError, ValueError, TypeError):
+        pass
+
+    try:
+        raw_jobs = []
+        for page in range(1, 6):
+            request = Request(
+                f"https://www.arbeitnow.com/api/job-board-api?page={page}",
+                headers={"User-Agent": "ResumeAnalyzerJobSearch/1.0"}
+            )
+            with urlopen(request, timeout=15) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+            page_jobs = payload.get("data", [])
+            if not isinstance(page_jobs, list) or not page_jobs:
+                break
+            raw_jobs.extend(page_jobs)
+            next_page = payload.get("links", {}).get("next")
+            if not next_page:
+                break
+
+        jobs = []
+        for item in raw_jobs:
+            if not isinstance(item, dict):
+                continue
+            listing_url = item.get("url") or ""
+            parsed_url = urlparse(listing_url)
+            host = (parsed_url.hostname or "").lower()
+            if parsed_url.scheme != "https" or not (
+                host == "arbeitnow.com" or host.endswith(".arbeitnow.com")
+                or host == "arbeitnow.co.uk" or host.endswith(".arbeitnow.co.uk")
+            ):
+                continue
+
+            title = item.get("title") or "Untitled role"
+            company = item.get("company_name") or "Company not listed"
+            location = item.get("location") or ("Remote" if item.get("remote") else "Location not specified")
+            description = _clean_job_description(item.get("description", ""))
+            tags = item.get("tags") or []
+            if not isinstance(tags, list):
+                tags = [str(tags)]
+            job_types = item.get("job_types") or []
+            if not isinstance(job_types, list):
+                job_types = [str(job_types)]
+            created_at = item.get("created_at")
+            try:
+                published = time.strftime("%Y-%m-%d", time.gmtime(float(created_at))) if created_at else ""
+            except (TypeError, ValueError, OverflowError):
+                published = str(created_at or "")[:10]
+
+            jobs.append({
+                "title": title,
+                "company": company,
+                "location": location,
+                "job_type": ", ".join(str(value).replace("_", " ").title() for value in job_types) or "Not specified",
+                "salary": "Not listed",
+                "category": ", ".join(str(value) for value in tags[:3]),
+                "description": description[:520] + ("…" if len(description) > 520 else ""),
+                "search_text": " ".join((title, company, location, " ".join(map(str, tags)), description)),
+                "publication_date": published,
+                "url": listing_url,
+                "source": "Arbeitnow",
+                "is_remote": bool(item.get("remote")),
+            })
+
+        os.makedirs(app.instance_path, exist_ok=True)
+        with open(cache_path, "w", encoding="utf-8") as cache_file:
+            json.dump({"fetched_at": time.time(), "jobs": jobs}, cache_file)
+        return jobs, None
+    except Exception:
+        if cached_jobs:
+            return cached_jobs, "Arbeitnow could not be refreshed; showing its last cached listings."
+        return [], "Arbeitnow listings are temporarily unavailable."
+
+
 @app.route('/Ai_Job_Search')
 def ai_job_search():
-    return render_template('Ai_Job_Search.html')
+    keywords = request.args.get("keywords", "").strip()[:160]
+    location = request.args.get("location", "").strip()[:100]
+    remotive_jobs, remotive_notice = _get_remotive_jobs()
+    arbeitnow_jobs, arbeitnow_notice = _get_arbeitnow_jobs()
+    jobs = arbeitnow_jobs + remotive_jobs
+    search_notices = [notice for notice in (arbeitnow_notice, remotive_notice) if notice]
+    search_notice = " ".join(search_notices) or None
+
+    # Avoid showing the same role twice when a company appears on both boards.
+    unique_jobs = []
+    seen_jobs = set()
+    for job in jobs:
+        identity = (job["title"].casefold(), job["company"].casefold(), job["location"].casefold())
+        if identity not in seen_jobs:
+            seen_jobs.add(identity)
+            unique_jobs.append(job)
+    jobs = unique_jobs
+
+    if location:
+        requested_location = location.casefold()
+        if requested_location == "remote":
+            jobs = [job for job in jobs if job.get("is_remote")]
+        elif requested_location != "anywhere":
+            jobs = [job for job in jobs if (
+                requested_location in job["location"].casefold()
+                or any(term in job["location"].casefold() for term in ("worldwide", "anywhere", "global"))
+                or (job.get("is_remote") and job["location"].casefold() == "remote")
+            )]
+
+    if keywords and jobs:
+        try:
+            matrix = TfidfVectorizer(stop_words="english").fit_transform(
+                [keywords] + [job["search_text"] for job in jobs]
+            )
+            scores = cosine_similarity(matrix[0:1], matrix[1:])[0]
+            for job, score in zip(jobs, scores):
+                job["match_score"] = round(float(score) * 100)
+            jobs.sort(key=lambda job: job.get("match_score", 0), reverse=True)
+        except ValueError:
+            for job in jobs:
+                job["match_score"] = 0
+    else:
+        for job in jobs:
+            job["match_score"] = None
+
+    return render_template(
+        "Ai_Job_Search.html",
+        jobs=jobs[:30],
+        keywords=keywords,
+        location=location,
+        search_notice=search_notice,
+        total_jobs=len(jobs),
+        source_url="https://remotive.com/remote-jobs",
+        arbeitnow_url="https://www.arbeitnow.com/",
+    )
 
 @app.route('/dashboard')
 def dashboard():

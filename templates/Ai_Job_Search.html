@@ -500,13 +500,13 @@
         <h1>Find your next <span class="gradient-text">opportunity</span></h1>
 
         <p>
-          Search for roles by title, skills, or location. AI matching can be
-          connected to your resume and job listings when the backend is ready.
+          Browse job listings from multiple job boards and rank them by how
+          closely their titles and descriptions match your skills or keywords.
         </p>
       </header>
 
       <section class="search-panel" aria-label="Search jobs">
-        <form class="search-fields" id="job-search-form">
+        <form class="search-fields" id="job-search-form" method="get" action="{{ url_for('ai_job_search') }}">
           <div class="field">
             <label for="keywords">Job title or skills</label>
             <input
@@ -514,6 +514,7 @@
               name="keywords"
               type="search"
               placeholder="e.g. Python developer, data analyst"
+              value="{{ keywords }}"
             >
           </div>
 
@@ -524,6 +525,7 @@
               name="location"
               type="text"
               placeholder="City or remote"
+              value="{{ location }}"
             >
           </div>
 
@@ -531,134 +533,79 @@
         </form>
 
         <p class="search-note">
-          Search controls are ready for backend integration.
+          Listings are provided by <a href="{{ arbeitnow_url }}" target="_blank" rel="noopener noreferrer">Arbeitnow</a>
+          and <a href="{{ source_url }}" target="_blank" rel="noopener noreferrer">Remotive</a>.
+          Results are ranked using TF-IDF text similarity and feeds refresh every six hours.
         </p>
+        {% if search_notice %}
+          <p class="search-note" role="status">{{ search_notice }}</p>
+        {% endif %}
       </section>
 
       <section aria-labelledby="results-title">
         <div class="results-heading">
           <div>
-            <h2 id="results-title">Example opportunities</h2>
-            <p>Sample listings to preview the design</p>
+            <h2 id="results-title">{% if keywords or location %}Job search results{% else %}Latest job opportunities{% endif %}</h2>
+            <p>{{ total_jobs }} listing{{ '' if total_jobs == 1 else 's' }}{% if total_jobs > 30 %} · showing the top 30{% endif %}</p>
           </div>
-
-          <select class="sort-select" aria-label="Sort jobs">
-            <option>Most relevant</option>
-            <option>Most recent</option>
-          </select>
         </div>
 
-        <div class="job-list">
-          <article class="job-card">
-            <div class="job-top">
-              <div class="job-main">
-                <div class="company-icon" aria-hidden="true">N</div>
-                <div>
-                  <h3 class="job-title">Junior Python Developer</h3>
-                  <p class="company-name">Northstar Technologies</p>
+        {% if jobs %}
+          <div class="job-list">
+            {% for job in jobs %}
+              <article class="job-card">
+                <div class="job-top">
+                  <div class="job-main">
+                    <div class="company-icon" aria-hidden="true">{{ job.company[0]|upper }}</div>
+                    <div>
+                      <h3 class="job-title">{{ job.title }}</h3>
+                      <p class="company-name">{{ job.company }}</p>
+                    </div>
+                  </div>
+                  {% if job.match_score is not none %}
+                    <span class="match-badge">{{ job.match_score }}% text match</span>
+                  {% else %}
+                    <span class="match-badge">{{ job.source }} listing</span>
+                  {% endif %}
                 </div>
-              </div>
-              <span class="match-badge">Sample job</span>
-            </div>
 
-            <div class="job-details">
-              <span>📍 Remote</span>
-              <span>💼 Full-time</span>
-              <span>💰 Salary not provided</span>
-            </div>
-
-            <p class="job-description">
-              Help build and maintain web applications, work with APIs, and
-              collaborate with a product team on software projects.
-            </p>
-
-            <div class="job-footer">
-              <div class="job-tags">
-                <span class="tag">Python</span>
-                <span class="tag">Flask</span>
-                <span class="tag">SQL</span>
-              </div>
-              <a class="apply-link" href="#">View opportunity →</a>
-            </div>
-          </article>
-
-          <article class="job-card">
-            <div class="job-top">
-              <div class="job-main">
-                <div class="company-icon" aria-hidden="true">A</div>
-                <div>
-                  <h3 class="job-title">Data Analyst</h3>
-                  <p class="company-name">Atlas Insights</p>
+                <div class="job-details">
+                  <span>📍 {{ job.location }}</span>
+                  <span>💼 {{ job.job_type }}</span>
+                  <span>💰 {{ job.salary }}</span>
+                  {% if job.publication_date %}<span>🗓 {{ job.publication_date[:10] }}</span>{% endif %}
                 </div>
-              </div>
-              <span class="match-badge">Sample job</span>
-            </div>
 
-            <div class="job-details">
-              <span>📍 Hybrid</span>
-              <span>💼 Full-time</span>
-              <span>💰 Salary not provided</span>
-            </div>
+                {% if job.description %}
+                  <p class="job-description">{{ job.description }}</p>
+                {% endif %}
 
-            <p class="job-description">
-              Analyze datasets, create reports and dashboards, and share
-              useful findings with teams across the business.
-            </p>
-
-            <div class="job-footer">
-              <div class="job-tags">
-                <span class="tag">SQL</span>
-                <span class="tag">Excel</span>
-                <span class="tag">Data visualization</span>
-              </div>
-              <a class="apply-link" href="#">View opportunity →</a>
-            </div>
-          </article>
-
-          <article class="job-card">
-            <div class="job-top">
-              <div class="job-main">
-                <div class="company-icon" aria-hidden="true">C</div>
-                <div>
-                  <h3 class="job-title">Frontend Developer</h3>
-                  <p class="company-name">Clover Digital</p>
+                <div class="job-footer">
+                  <div class="job-tags">
+                    {% if job.category %}<span class="tag">{{ job.category }}</span>{% endif %}
+                    <span class="tag">Source: {{ job.source }}</span>
+                  </div>
+                  <a class="apply-link" href="{{ job.url }}" target="_blank" rel="noopener noreferrer">View on {{ job.source }} →</a>
                 </div>
-              </div>
-              <span class="match-badge">Sample job</span>
-            </div>
-
-            <div class="job-details">
-              <span>📍 Remote</span>
-              <span>💼 Contract</span>
-              <span>💰 Salary not provided</span>
-            </div>
-
+              </article>
+            {% endfor %}
+          </div>
+        {% else %}
+          <div class="job-card">
             <p class="job-description">
-              Build responsive user interfaces and work with designers and
-              backend developers to improve web products.
+              {% if search_notice %}
+                {{ search_notice }}
+              {% elif keywords or location %}
+                No listings matched these search filters. Try a broader title, skill, or location.
+              {% else %}
+                No listings are available right now. Please try again later.
+              {% endif %}
             </p>
-
-            <div class="job-footer">
-              <div class="job-tags">
-                <span class="tag">JavaScript</span>
-                <span class="tag">HTML</span>
-                <span class="tag">CSS</span>
-              </div>
-              <a class="apply-link" href="#">View opportunity →</a>
-            </div>
-          </article>
-        </div>
+          </div>
+        {% endif %}
       </section>
     </main>
   </div>
 
-  <script>
-    document
-      .getElementById("job-search-form")
-      .addEventListener("submit", function (event) {
-        event.preventDefault();
-        alert("The search page is ready. Connect the search form to the backend to return real jobs.");
-      });
-  </script>
 </body>
 </html>
